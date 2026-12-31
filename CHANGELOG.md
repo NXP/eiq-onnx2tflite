@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `[onnx2tflite]` `Expand` now translates its `shape` input to the channels last format when the data tensor is channels last
+
 ## [0.12.0] - 2026-10-06
 
 ### Added

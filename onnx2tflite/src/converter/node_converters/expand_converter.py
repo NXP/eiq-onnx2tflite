@@ -13,6 +13,7 @@ import numpy as np
 from onnx2tflite.lib.tflite import BuiltinOperator as tflBuiltinOperator
 from onnx2tflite.lib.tflite.TensorType import TensorType
 from onnx2tflite.src import errors
+from onnx2tflite.src.converter.conversion import translator
 from onnx2tflite.src.converter.conversion.common import OpsList
 from onnx2tflite.src.converter.node_converter import NodeConverter
 from onnx2tflite.src.converter.quantization_utils import propagate_quantization
@@ -53,26 +54,45 @@ class ExpandConverter(NodeConverter):
         if new_shape.type != TensorType.INT64:
             raise ConversionError(errors.Code.INVALID_TYPE, f"Input 'Shape' must be 'INT64' data type. Got '{new_shape.type}'.")
 
-        if tensor_has_data(new_shape):
+        x_is_channels_last = x.tensor_format.is_channels_last()
+        new_shape_is_static = tensor_has_data(new_shape)
+        shape_length = new_shape.tmp_buffer.data.size if new_shape_is_static else new_shape.shape.vector[0]
+
+        if (x_is_channels_last or output.tensor_format.is_channels_last()) and shape_length > x.rank:
+            raise ConversionError(
+                errors.Code.NOT_IMPLEMENTED,
+                "ONNX Operator 'Expand' with a channels last input and a higher rank 'shape' input is not supported.",
+            )
+
+        if new_shape_is_static:
             # Try to broadcast shape and check if broadcasting has an effect on output shape
-            broadcasted_shape = np.broadcast_shapes(x.shape.vector, new_shape.tmp_buffer.data)
-            output_shape_same_as_input = np.array_equal(x.shape.vector, broadcasted_shape)
+            x_shape = translator.dims_to_channels_first(x.shape.vector) if x_is_channels_last else x.shape.vector
+            broadcasted_shape = np.broadcast_shapes(x_shape, new_shape.tmp_buffer.data)
+            output_shape_same_as_input = np.array_equal(x_shape, broadcasted_shape)
 
             if output_shape_same_as_input and self.builder.operator_can_be_skipped(t_op, self.inspector):
                 logger.info("Skipping operator 'Expand' because 'new_shape' input has no effect on output shape.")
                 self.builder.redirect_tensor(t_op.tmp_outputs[0], t_op.tmp_inputs[0])
                 return []
 
-        if any(input_tensor.tensor_format.is_channels_last() for input_tensor in t_op.tmp_inputs):
-            raise ConversionError(errors.Code.NOT_IMPLEMENTED, "ONNX Operator 'Expand' uses shape broadcasting for its input tensors."
-                " This requires explicit support by the converter and has not yet been "
-                "implemented!")
+        x_shape_vector = x.shape.vector
+        if x_is_channels_last:
+            perm = translator.create_channels_first_to_channels_last_permutation(x.rank, True)
+            if new_shape_is_static:
+                # Pad the shape to the input rank and permute it to the channels last format
+                shape_data = [1] * (x.rank - shape_length) + list(new_shape.tmp_buffer.data)
+                shape_data = translator.apply_permutation_to(shape_data, perm)
+                new_shape = self.builder.create_tensor_for_data(np.array(shape_data, np.int64), "new_shape")
+                t_op.tmp_inputs[1] = new_shape
+            else:
+                # BroadcastArgs needs the input shape in the ONNX format, its output is permuted afterwards
+                x_shape_vector = translator.dims_to_channels_first(x.shape.vector)
 
         ops = OpsList()
 
-        x_shape_tensor = self.builder.create_tensor_for_data(np.array(x.shape.vector, np.int64), "x_shape")
+        x_shape_tensor = self.builder.create_tensor_for_data(np.array(x_shape_vector, np.int64), "x_shape")
 
-        broadcasted_shape = [max(new_shape.rank, x.rank)]
+        broadcasted_shape = [max(shape_length, x.rank)]
         broadcast_output_tensor = self.builder.create_empty_tensor(
             "broadcasted_shape", TensorType.INT64, broadcasted_shape
         )
@@ -93,6 +113,9 @@ class ExpandConverter(NodeConverter):
         broadcast_to.tmp_version = 2
 
         ops.middle_op = broadcast_to
+
+        if x_is_channels_last and not new_shape_is_static:
+            ops.add_pre(self.builder.create_gather_before(broadcast_to, 1, perm, broadcasted_shape))
 
         if x.quantization is not None and output.quantization is not None and x.quantization != output.quantization:
             # I/O q-params doesn't match -> external quantizer was used or removed Clip/Relu modified q-params.
