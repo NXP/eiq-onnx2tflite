@@ -85,6 +85,42 @@ def test_convert_expand_inputs_static_quantized():
     assert output_quant_params['zero_points'] == [0]
 
 
+@pytest.mark.parametrize("new_shape_dynamic", [False, True], ids=["static", "dynamic"])
+def test_convert_expand_channels_first(new_shape_dynamic: bool):
+    input_shape = [1, 4, 1, 1]
+    new_shape_data = [1, 4, 80, 120]
+    output_shape = [1, 4, 80, 120]
+    input_data = np.arange(math.prod(input_shape), dtype=np.float32).reshape(input_shape)
+
+    inputs = [onnx.helper.make_tensor_value_info("input", TensorProto.FLOAT, input_shape)]
+    if new_shape_dynamic:
+        inputs.append(onnx.helper.make_tensor_value_info("new_shape", TensorProto.INT64, [len(new_shape_data)]))
+
+    graph = onnx.helper.make_graph(
+        [
+            onnx.helper.make_node("Expand", ["input", "new_shape"], ["y1"]),
+            onnx.helper.make_node("MaxPool", ["y1"], ["output"], kernel_shape=[1, 1], strides=[1, 1]),
+        ],
+        "graph-expand-channels-first",
+        inputs,
+        [onnx.helper.make_tensor_value_info("output", TensorProto.FLOAT, output_shape)],
+        initializer=[] if new_shape_dynamic else [
+            onnx.helper.make_tensor("new_shape", TensorProto.INT64, [len(new_shape_data)], new_shape_data)
+        ],
+        value_info=(
+            [onnx.helper.make_tensor_value_info("y1", TensorProto.FLOAT, output_shape)] if new_shape_dynamic else []
+        ),
+    )
+    model = onnx.helper.make_model(graph)
+    onnx.checker.check_model(model)
+
+    if new_shape_dynamic:
+        input_data = {0: input_data, 1: np.array(new_shape_data, dtype=np.int64)}
+        executors.convert_run_compare(model, input_data, conversion_config=SkipShapeInferenceConfig())
+    else:
+        executors.convert_run_compare(model, input_data)
+
+
 @pytest.mark.parametrize("input_shape,new_shape_data,input_type", [
     pytest.param([2, 2, 10, 1], [2], TensorProto.INT32, id="input=4D-new_shape=1D-int32"),
     pytest.param([1, 2, 10, 5], [2, 1, 1, 1], TensorProto.INT32, id="input=4D-new_shape=4D-int32"),
